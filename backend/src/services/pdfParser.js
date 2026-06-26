@@ -1,4 +1,5 @@
 import pdf from 'pdf-parse';
+import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 
 const KNOWN_TXN_TYPES = [
   'OPENING_BALANCE',
@@ -31,8 +32,14 @@ const GLUED_DATE_PATTERN =
 const AMOUNT_TAIL_PATTERN =
   /([\d,]+\.\d{2})\s+([\d,]+\.\d{2})\s+([\d,]+\.\d{2})\s*$/;
 
-const GLUED_AMOUNT_PATTERN =
-  /(\d{2})((?:\d{1,3}(?:,\d{3})*|\d+)\.\d{2})((?:\d{1,3}(?:,\d{3})*|\d+)\.\d{2})((?:\d{1,3}(?:,\d{3})*|\d+)\.\d{2})/g;
+const AMOUNT_VALUE_SOURCE = String.raw`(?:\d{1,3}(?:,\d{3})*|\d+)\.\d{2}`;
+const GLUED_AMOUNT_PATTERNS = [2, 4].map(
+  (branchLength) =>
+    new RegExp(
+      `(\\d{${branchLength}})(${AMOUNT_VALUE_SOURCE})(${AMOUNT_VALUE_SOURCE})(${AMOUNT_VALUE_SOURCE})`,
+      'g'
+    )
+);
 
 const GLUED_OPENING_AMOUNTS =
   /^([\d,]+\.\d{2})([\d,]+\.\d{2})([\d,]+\.\d{2})/;
@@ -63,11 +70,40 @@ const HEADER_FOOTER_PATTERNS = [
   /^={3,}$/,
 ];
 
+const PDF_LAYOUT_COLUMNS = [
+  { key: 'ctr_batch_no', minX: 35, maxX: 105 },
+  { key: 'txn_dt', minX: 105, maxX: 205 },
+  { key: 'post_date', minX: 205, maxX: 265 },
+  { key: 'txn_type', minX: 265, maxX: 380 },
+  { key: 'ref_chq_no', minX: 380, maxX: 455 },
+  { key: 'narration', minX: 455, maxX: 700 },
+  { key: 'ref_txn_no', minX: 700, maxX: 815 },
+  { key: 'txn_branch', minX: 815, maxX: 880 },
+  { key: 'debit', minX: 880, maxX: 945 },
+  { key: 'credit', minX: 945, maxX: 1015 },
+  { key: 'balance', minX: 1015, maxX: 1095 },
+];
+
+const PDF_LAYOUT_Y_TOLERANCE = 2;
+
 export function parseIndianAmount(value) {
   if (value === null || value === undefined || value === '') return 0;
   const cleaned = String(value).replace(/,/g, '').trim();
   const num = Number(cleaned);
   return Number.isFinite(num) ? num : 0;
+}
+
+function normalizeCellValue(value) {
+  return String(value || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function appendCellValue(existing, addition) {
+  const next = normalizeCellValue(addition);
+  if (!next) return normalizeCellValue(existing);
+  const current = normalizeCellValue(existing);
+  return current ? `${current} ${next}` : next;
 }
 
 export function isGluedBankFormat(text) {
@@ -134,16 +170,58 @@ function adjustGluedBlockStart(flat, dateIndex) {
   return start;
 }
 
-function findLastGluedAmount(text) {
-  const pattern = new RegExp(GLUED_AMOUNT_PATTERN.source, 'g');
-  let last = null;
-  let match;
+function nearlyEqual(a, b) {
+  return Math.abs(a - b) < 0.01;
+}
 
-  while ((match = pattern.exec(text)) !== null) {
-    last = match;
+function findLastGluedAmount(text, previousBalance = null) {
+  const candidates = [];
+
+  for (const sourcePattern of GLUED_AMOUNT_PATTERNS) {
+    const pattern = new RegExp(sourcePattern.source, 'g');
+    let match;
+
+    while ((match = pattern.exec(text)) !== null) {
+      const candidate = {
+        index: match.index,
+        end: match.index + match[0].length,
+        txn_branch: match[1],
+        debit: parseIndianAmount(match[2]),
+        credit: parseIndianAmount(match[3]),
+        balance: parseIndianAmount(match[4]),
+      };
+
+      if (previousBalance !== null) {
+        candidate.balanceDiff = Math.abs(
+          previousBalance - candidate.debit + candidate.credit - candidate.balance
+        );
+      }
+
+      candidates.push(candidate);
+    }
   }
 
-  return last;
+  if (candidates.length === 0) return null;
+
+  const lastEnd = Math.max(...candidates.map((candidate) => candidate.end));
+  const lastCandidates = candidates.filter((candidate) => candidate.end === lastEnd);
+
+  if (previousBalance !== null) {
+    const reconciled = lastCandidates
+      .filter((candidate) =>
+        nearlyEqual(
+          previousBalance - candidate.debit + candidate.credit,
+          candidate.balance
+        )
+      )
+      .sort((a, b) => a.balanceDiff - b.balanceDiff);
+
+    if (reconciled.length > 0) return reconciled[0];
+  }
+
+  return lastCandidates.sort(
+    (a, b) => a.txn_branch.length - b.txn_branch.length
+  )[0];
 }
 
 export function splitGluedTransactionBlocks(text) {
@@ -204,6 +282,10 @@ function extractTxnType(remainder) {
   return { txnType: remainder.trim(), afterType: '' };
 }
 
+function isBranchToken(token) {
+  return /^\d{2,4}$/.test(token);
+}
+
 function parseMiddleFields(afterType) {
   if (!afterType) {
     return { ref_chq_no: '', narration: '', ref_txn_no: '', txn_branch: '' };
@@ -221,11 +303,15 @@ function parseMiddleFields(afterType) {
   let narration = '';
 
   if (numericIndices.length >= 3) {
-    const branchIdx = numericIndices[numericIndices.length - 1];
-    const refTxnIdx = numericIndices[numericIndices.length - 2];
+    const lastNumericIdx = numericIndices[numericIndices.length - 1];
+    const hasBranch = isBranchToken(tokens[lastNumericIdx]);
+    const branchIdx = hasBranch ? lastNumericIdx : -1;
+    const refTxnIdx = hasBranch
+      ? numericIndices[numericIndices.length - 2]
+      : lastNumericIdx;
     const refChqIdx = numericIndices[0];
 
-    txn_branch = tokens[branchIdx];
+    txn_branch = hasBranch ? tokens[branchIdx] : '';
     ref_txn_no = tokens[refTxnIdx];
     ref_chq_no = tokens[refChqIdx];
     narration = tokens.slice(refChqIdx + 1, refTxnIdx).join(' ').trim();
@@ -243,7 +329,7 @@ function parseMiddleFields(afterType) {
   return { ref_chq_no, narration, ref_txn_no, txn_branch };
 }
 
-function parseGluedBlock(block) {
+function parseGluedBlock(block, previousBalance = null) {
   const startMatch = block.match(
     new RegExp(
       `^(?:(\\d{1,2}))?${GLUED_DATE_PATTERN.source}(${TXN_TYPE_PATTERN})`
@@ -282,15 +368,15 @@ function parseGluedBlock(block) {
     };
   }
 
-  const amountMatch = findLastGluedAmount(afterType);
+  const amountMatch = findLastGluedAmount(afterType, previousBalance);
   if (!amountMatch) {
     throw new Error('Could not parse glued amounts');
   }
 
-  const debit = parseIndianAmount(amountMatch[2]);
-  const credit = parseIndianAmount(amountMatch[3]);
-  const balance = parseIndianAmount(amountMatch[4]);
-  const txn_branch = amountMatch[1];
+  const debit = amountMatch.debit;
+  const credit = amountMatch.credit;
+  const balance = amountMatch.balance;
+  const txn_branch = amountMatch.txn_branch;
 
   const beforeAmounts = afterType.slice(0, amountMatch.index).trim();
   const refTxnMatch = beforeAmounts.match(/(\d{17,20})\s*$/);
@@ -377,17 +463,132 @@ function parseSpacedTransactions(text) {
 function parseGluedTransactions(text) {
   const blocks = splitGluedTransactionBlocks(text);
   const transactions = [];
+  let previousBalance = null;
 
   for (let i = 0; i < blocks.length; i++) {
     try {
-      const txn = parseGluedBlock(blocks[i]);
+      const txn = parseGluedBlock(blocks[i], previousBalance);
       transactions.push({ ...txn, row_index: i });
+      previousBalance = txn.balance;
     } catch {
       // Skip unparseable blocks
     }
   }
 
   return transactions;
+}
+
+function assignLayoutItemsToColumns(items) {
+  const cells = {};
+
+  for (const item of [...items].sort((a, b) => a.x - b.x)) {
+    const column = PDF_LAYOUT_COLUMNS.find(
+      (col) => item.x >= col.minX && item.x < col.maxX
+    );
+
+    if (column) {
+      cells[column.key] = appendCellValue(cells[column.key], item.text);
+    }
+  }
+
+  return cells;
+}
+
+function groupLayoutItemsIntoLines(items) {
+  const lines = [];
+
+  for (const item of [...items].sort((a, b) => b.y - a.y || a.x - b.x)) {
+    let line = lines.find(
+      (candidate) => Math.abs(candidate.y - item.y) <= PDF_LAYOUT_Y_TOLERANCE
+    );
+
+    if (!line) {
+      line = { y: item.y, items: [] };
+      lines.push(line);
+    }
+
+    line.items.push(item);
+  }
+
+  return lines
+    .map((line) => ({
+      y: line.y,
+      items: line.items.sort((a, b) => a.x - b.x),
+    }))
+    .sort((a, b) => b.y - a.y);
+}
+
+function isLayoutTransactionStart(cells) {
+  return (
+    /^\d{2}-\d{2}-\d{4}\s+\d{2}:\d{2}:\d{2}$/.test(cells.txn_dt || '') &&
+    /^\d{2}-\d{2}-\d{4}$/.test(cells.post_date || '')
+  );
+}
+
+function createLayoutTransaction(cells, rowIndex) {
+  let txnType = normalizeCellValue(cells.txn_type);
+  let narration = normalizeCellValue(cells.narration);
+
+  if (!txnType && narration === 'OPENING_BALANCE') {
+    txnType = narration;
+    narration = '';
+  }
+
+  return {
+    row_index: rowIndex,
+    ctr_batch_no: normalizeCellValue(cells.ctr_batch_no) || '1',
+    txn_dt: normalizeCellValue(cells.txn_dt),
+    post_date: normalizeCellValue(cells.post_date),
+    txn_type: txnType,
+    ref_chq_no: normalizeCellValue(cells.ref_chq_no),
+    narration,
+    ref_txn_no: normalizeCellValue(cells.ref_txn_no),
+    txn_branch: normalizeCellValue(cells.txn_branch),
+    debit: parseIndianAmount(cells.debit),
+    credit: parseIndianAmount(cells.credit),
+    balance: parseIndianAmount(cells.balance),
+  };
+}
+
+function mergeLayoutContinuation(transaction, cells) {
+  if (!transaction) return;
+
+  for (const key of ['narration', 'ref_txn_no']) {
+    transaction[key] = appendCellValue(transaction[key], cells[key]);
+  }
+}
+
+async function parseTransactionsFromLayoutBuffer(buffer) {
+  const data = new Uint8Array(buffer);
+  const document = await pdfjsLib.getDocument({ data, disableWorker: true }).promise;
+  const transactions = [];
+
+  for (let pageNumber = 1; pageNumber <= document.numPages; pageNumber++) {
+    const page = await document.getPage(pageNumber);
+    const textContent = await page.getTextContent();
+    const items = textContent.items
+      .map((item) => ({
+        text: normalizeCellValue(item.str),
+        x: item.transform[4],
+        y: item.transform[5],
+      }))
+      .filter((item) => item.text.length > 0);
+
+    let current = null;
+
+    for (const line of groupLayoutItemsIntoLines(items)) {
+      const cells = assignLayoutItemsToColumns(line.items);
+
+      if (isLayoutTransactionStart(cells)) {
+        current = createLayoutTransaction(cells, transactions.length);
+        transactions.push(current);
+      } else {
+        mergeLayoutContinuation(current, cells);
+      }
+    }
+  }
+
+  return transactions.filter((txn) => txn.txn_dt && txn.post_date);
 }
 
 export function parseTransactionsFromText(text) {
@@ -406,6 +607,13 @@ export function parseTransactionsFromText(text) {
 }
 
 export async function parsePdfBuffer(buffer) {
+  try {
+    const transactions = await parseTransactionsFromLayoutBuffer(buffer);
+    if (transactions.length > 0) return transactions;
+  } catch {
+    // Fall back to text parsing for simple PDFs or unsupported layouts.
+  }
+
   const data = await pdf(buffer);
   return parseTransactionsFromText(data.text);
 }

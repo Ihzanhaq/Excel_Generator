@@ -28,3 +28,23 @@ test('parsePdfBuffer parses minimal PDF fixture', async () => {
   assert.ok(transactions.length >= 1);
   assert.equal(transactions[0].txn_type, 'OPENING_BALANCE');
 });
+
+test('parsePdfBuffer uses PDF coordinates for Shabeer statement columns', async () => {
+  const pdfBuffer = readFileSync(join(__dirname, '..', '..', 'SHABEER P 25-26.pdf'));
+  const transactions = await parsePdfBuffer(pdfBuffer);
+
+  const serviceCharge = transactions.find(
+    (txn) =>
+      txn.txn_type === 'Service Charges Debit' &&
+      txn.txn_dt === '07-04-2025 03:07:38'
+  );
+
+  assert.ok(serviceCharge);
+  assert.equal(serviceCharge.ctr_batch_no, '47547');
+  assert.equal(serviceCharge.narration, 'BHIM_RENT_MAR_38240827900577');
+  assert.match(serviceCharge.ref_txn_no, /^SCREF\d+$/);
+  assert.equal(serviceCharge.txn_branch, '3474');
+  assert.equal(serviceCharge.debit, 153);
+  assert.equal(serviceCharge.credit, 0);
+  assert.equal(serviceCharge.balance, 24753.82);
+});

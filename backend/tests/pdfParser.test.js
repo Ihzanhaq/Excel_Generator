@@ -57,6 +57,16 @@ test('parseTransactionBlock handles OPENING_BALANCE', () => {
   assert.equal(txn.credit, 17959.82);
 });
 
+test('parseTransactionBlock does not treat ref txn as branch', () => {
+  const block =
+    '1 02-04-2025 09:15:00 02-04-2025 IMPS Debit Transaction 123456789012 Invoice 123 20250402091500112233 1,400.00 0.00 16,729.82';
+  const txn = parseTransactionBlock(block);
+  assert.equal(txn.ref_chq_no, '123456789012');
+  assert.equal(txn.ref_txn_no, '20250402091500112233');
+  assert.equal(txn.txn_branch, '');
+  assert.match(txn.narration, /Invoice 123/);
+});
+
 test('parseTransactionsFromText parses shabeer statement tail', () => {
   const tail = readFileSync(
     join(__dirname, 'fixtures', 'shabeer-tail.txt'),
@@ -92,4 +102,13 @@ test('parseTransactionsFromText parses shabeer glued format sample', () => {
   assert.equal(credit.txn_type, 'IMPS Credit Transaction');
   assert.equal(credit.credit, 170);
   assert.match(credit.narration, /UPI\/CR/);
+
+  const nach = transactions.find(
+    (t) => t.txn_type === 'NACH/ECS Customer Debit'
+  );
+  assert.ok(nach);
+  assert.equal(nach.txn_branch, '3474');
+  assert.equal(nach.debit, 2397);
+  assert.equal(nach.credit, 0);
+  assert.equal(nach.balance, 14001.82);
 });
